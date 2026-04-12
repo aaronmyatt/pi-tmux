@@ -7,6 +7,8 @@
 
 import { execSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 // ── Shell helpers ──────────────────────────────────────────────────────
 
@@ -42,10 +44,79 @@ export function getGitRoot(cwd: string): string | null {
 
 // ── Session helpers ────────────────────────────────────────────────────
 
-export function sessionName(gitRoot: string): string {
+/**
+ * Minimal project-local config supported by the tmux utilities.
+ *
+ * We intentionally keep this schema tiny so teams can override naming without
+ * learning or maintaining a large settings surface.
+ */
+interface TmuxProjectConfig {
+  sessionName?: unknown;
+}
+
+/**
+ * Normalize a user-supplied tmux session name into a shell-safe, predictable
+ * target string.
+ *
+ * Why sanitize?
+ * - tmux targets are interpolated into commands throughout this package, so we
+ *   avoid whitespace and unusual punctuation that make shell quoting fragile.
+ * - Lowercasing and collapsing separators turns names like "Pipe Down Core"
+ *   into a stable session target such as "pipe-down-core".
+ *
+ * Ref: https://man.openbsd.org/tmux
+ */
+export function sanitizeSessionName(raw: string): string | undefined {
+  const normalized = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 48);
+
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+/**
+ * Default naming keeps collisions unlikely when many repositories share the
+ * same basename (for example lots of repos named "core"). The short hash makes
+ * the default deterministic without requiring any user configuration.
+ */
+function defaultSessionName(gitRoot: string): string {
   const slug = gitRoot.split("/").pop()!.slice(0, 16).toLowerCase();
   const hash = createHash("md5").update(gitRoot).digest("hex").slice(0, 8);
   return `${slug}-${hash}`;
+}
+
+/**
+ * Resolve the effective tmux session name for a project.
+ *
+ * Resolution order:
+ * 1. `PI_TMUX_SESSION_NAME` for ad-hoc shell overrides
+ * 2. `<gitRoot>/.pi/tmux.json` with `{ "sessionName": "..." }`
+ * 3. deterministic hashed default from the repository root
+ *
+ * The project-local file makes session names human-friendly and shareable in a
+ * repository, while the fallback keeps the package zero-config.
+ */
+export function sessionName(gitRoot: string): string {
+  const envOverride = sanitizeSessionName(process.env.PI_TMUX_SESSION_NAME ?? "");
+  if (envOverride) return envOverride;
+
+  try {
+    const configPath = join(gitRoot, ".pi", "tmux.json");
+    const parsed = JSON.parse(readFileSync(configPath, "utf-8")) as TmuxProjectConfig;
+    if (typeof parsed.sessionName === "string") {
+      const configured = sanitizeSessionName(parsed.sessionName);
+      if (configured) return configured;
+    }
+  } catch {
+    // Missing or malformed config should not break tmux support. Falling back
+    // keeps the utilities usable while the user edits the override file.
+  }
+
+  return defaultSessionName(gitRoot);
 }
 
 export function sessionExists(name: string): boolean {

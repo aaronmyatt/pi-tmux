@@ -12,6 +12,9 @@
     "tmux"
   ],
   "license": "Apache-2.0",
+  "scripts": {
+    "test": "npx tsx --test tmux-utils.test.ts"
+  },
   "pi": {
     "extensions": [
       "./extensions"

@@ -47,6 +47,32 @@ The notification includes a peek of the window output so the agent can decide wh
 - `/tmux:cat` — Select a tmux window and bring its output into the conversation
 - `/tmux:clear` — Kill idle tmux windows (shells with no running child processes)
 
+### Human-friendly session names
+
+By default, `pi-tmux` uses a deterministic session name derived from the git root:
+
+- `<repo-basename>-<short-hash>`
+
+That keeps collisions unlikely when many repositories share the same name, but it can be hard to read. You can override the session name in two ways.
+
+**Project-local override** — add `<gitRoot>/.pi/tmux.json`:
+
+```json
+{
+  "sessionName": "pipe-down-core"
+}
+```
+
+This is the best option when you want the whole team to use the same tmux session name for a repository.
+
+**Temporary shell override** — set an environment variable before launching Pi:
+
+```bash
+export PI_TMUX_SESSION_NAME=pipe-down-core
+```
+
+The override is sanitized to a tmux-friendly target (for example, spaces become `-`, and the name is lowercased).
+
 ## Library usage
 
 The package exports reusable tmux utility functions from `tmux-utils` that other extensions can import:
@@ -70,7 +96,7 @@ const winIdx = runInWindow(session, gitRoot, "vim foo.ts", "editor");
 openTerminalTab(session, winIdx);
 ```
 
-Available exports: `exec`, `execSafe`, `escapeForTmux`, `getGitRoot`, `sessionName`, `sessionExists`, `ensureSession`, `getWindows`, `formatWindowLines`, `capturePanes`, `runInWindow`, `openTerminalTab`, `attachToSession`.
+Available exports: `exec`, `execSafe`, `escapeForTmux`, `getGitRoot`, `sanitizeSessionName`, `sessionName`, `sessionExists`, `ensureSession`, `getWindows`, `formatWindowLines`, `capturePanes`, `runInWindow`, `openTerminalTab`, `attachToSession`.
 
 ## Credits
 
