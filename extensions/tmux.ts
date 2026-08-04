@@ -1,23 +1,28 @@
 /**
- * tmux extension - manages a tmux session per project (git root).
+ * tmux extension — launches a tmux workspace for a project, starts Pi with a
+ * task (fire-and-forget), and opens the session in a new Ghostty window.
  *
- * Tool: tmux (run/attach/peek/list/kill)
- * Commands: /tmux (attach in iTerm2), /tmux:cat (capture window output into conversation)
+ * This is a delegation tool: it sets up the workspace and hands control to the
+ * human. No monitoring, no completion tracking, no reporting back.
  *
- * Completion notifications: commands are wrapped so that when they finish,
- * a signal file is written. A fs.watch picks it up and injects a message
- * into the conversation with the exit code and recent output.
+ * Tool:
+ *   tmux  — create a workspace, start Pi on a task, open Ghostty
+ *
+ * Commands:
+ *   /tmux       — open a terminal attached to this project's tmux session
+ *   /tmux:cat   — capture tmux window output into the conversation
+ *   /tmux:clear — kill idle (finished) tmux windows
+ *
+ * Ref: https://github.com/indigoviolet/pi-tmux
  */
 
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Text } from "@mariozechner/pi-tui";
 import { Type, type Static } from "@sinclair/typebox";
-import { StringEnum } from "@mariozechner/pi-ai";
-import { execSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { watch as chokidarWatch, type FSWatcher } from "chokidar";
+import { execSync } from "node:child_process";
 
 import {
   exec,
@@ -25,315 +30,104 @@ import {
   escapeForTmux,
   getGitRoot,
   sessionName,
+  sanitizeSessionName,
   sessionExists,
   ensureSession,
   getWindows,
-  formatWindowLines,
   capturePanes,
-  runInWindow,
-  openTerminalTab,
   attachToSession,
 } from "../tmux-utils.js";
 
+// ── Tool parameters ─────────────────────────────────────────────────────
 
-const SIGNAL_BASE = "/tmp/pi-tmux";
-
+/**
+ * The tool accepts a task string, an optional working directory, and an
+ * optional session-name override.  Everything else is derived automatically
+ * (git root, session naming, window layout).
+ *
+ * Ref (TypeBox schema builder): https://github.com/sinclairzx81/typebox
+ */
 const TmuxParams = Type.Object({
-  action: StringEnum(["run", "attach", "peek", "list", "kill", "mute"] as const),
-  command: Type.Optional(
+  task: Type.String({
+    description: "The task or request to hand off to the new Pi session.",
+  }),
+  cwd: Type.Optional(
     Type.String({
-      description: "Command to run (for 'run' action).",
+      description:
+        "Project directory. Defaults to the current working directory. " +
+        "For git projects the git root is resolved automatically.",
     })
   ),
   name: Type.Optional(
     Type.String({
-      description: "Short descriptive name for the tmux window (for 'run' action). E.g. 'dev-server'.",
-    })
-  ),
-  silenceTimeout: Type.Optional(
-    Type.Number({
-      description: "Seconds of silence before notifying that the command may be waiting for input (for 'run' action). Omit or 0 to disable. Default 60.",
-    })
-  ),
-  silenceBackoffFactor: Type.Optional(
-    Type.Number({
-      description: "Multiply silence interval after each notification (for 'run' action). Default 1.5.",
-    })
-  ),
-  silenceBackoffCap: Type.Optional(
-    Type.Number({
-      description: "Max silence interval in seconds (for 'run' action). Default 300 (5 min).",
-    })
-  ),
-  window: Type.Optional(
-    Type.Union([Type.Number(), Type.String()], {
-      description: "Window index (for 'attach', 'peek', or 'mute') or 'all' (for 'peek'). Defaults to 'all' for peek.",
+      description:
+        "Override the tmux session name. Defaults to a name derived from " +
+        "the git root, or a random name for ad-hoc (non-git) projects.",
     })
   ),
 });
 
 type TmuxInput = Static<typeof TmuxParams>;
 
-
-
-interface SilenceConfig {
-  timeout: number;
-  factor: number;
-  cap: number;
-}
-
-/**
- * Write a per-window script that echoes itself before executing.
- * cat "$0" prints the full script (including heredocs etc. that set -x misses),
- * then a separator, then the actual command runs.
- *
- * If silence config is provided, sets up monitor-silence and an alert-silence
- * hook on the window to write a signal file when the command goes quiet.
- */
-function sendCommandWithSignal(signalDir: string, session: string, windowIndex: number, cmd: string, silence?: SilenceConfig): string {
-  const scriptDir = join(signalDir, "s");
-  mkdirSync(scriptDir, { recursive: true });
-  const id = randomBytes(4).toString("hex");
-  const signalFile = join(signalDir, `${session}.${windowIndex}.${id}`);
-  const scriptPath = join(scriptDir, `${session}.${windowIndex}.${id}.sh`);
-  writeFileSync(scriptPath, `#!/usr/bin/env bash
-cat "$0"
-echo '---'
-${cmd}
-__rc=$?
-echo $__rc > "${signalFile}"
-`, { mode: 0o755 });
-  exec(`tmux send-keys -t ${session}:${windowIndex} "${escapeForTmux(scriptPath)}" C-m`);
-
-  if (silence && silence.timeout > 0) {
-    const silenceSignalFile = join(signalDir, `silent.${session}.${windowIndex}.${id}`);
-    exec(`tmux set-option -w -t ${session}:${windowIndex} monitor-silence ${silence.timeout}`);
-    const hookCmd = `run-shell 'echo 1 > "${escapeForTmux(silenceSignalFile)}"' ; kill-session -C -t ${session}`;
-    exec(`tmux set-hook -w -t ${session}:${windowIndex} alert-silence "${escapeForTmux(hookCmd)}"`);
-  }
-
-  return id;
-}
-
-function addWindow(signalDir: string, session: string, gitRoot: string, cmd: string, name?: string, silence?: SilenceConfig): { index: number; id: string } {
-  const winName = (name ?? cmd.split(/[|;&\s]/)[0].split("/").pop() ?? "shell").slice(0, 30);
-  const raw = exec(
-    `tmux new-window -t ${session} -n "${escapeForTmux(winName)}" -c "${gitRoot}" -P -F "#{window_index}"`
-  );
-  const idx = parseInt(raw);
-  const id = sendCommandWithSignal(signalDir, session, idx, cmd, silence);
-  return { index: idx, id };
-}
+// ── Extension entry point ───────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-  const globalState = globalThis as typeof globalThis & {
-    __piTmuxRunAndAttachUnsubscribe?: (() => void) | undefined;
-  };
-  // Each pi instance gets its own signal directory to avoid cross-talk.
-  // Resolved lazily on first use (needs session_start to have fired).
-  let SIGNAL_DIR: string | null = null;
 
-  function getSignalDir(): string {
-    if (!SIGNAL_DIR) {
-      // Shouldn't happen — run is called after session_start
-      SIGNAL_DIR = join(SIGNAL_BASE, randomBytes(8).toString("hex"));
-      mkdirSync(SIGNAL_DIR, { recursive: true });
-    }
-    return SIGNAL_DIR;
-  }
+  // ── Slash commands ──────────────────────────────────────────────────
 
-  pi.on("session_start", async (_event, ctx) => {
-    const sessionFile = ctx.sessionManager.getSessionFile();
-    const id = sessionFile
-      ? createHash("md5").update(sessionFile).digest("hex").slice(0, 16)
-      : randomBytes(8).toString("hex");
-    SIGNAL_DIR = join(SIGNAL_BASE, id);
-    mkdirSync(SIGNAL_DIR, { recursive: true });
-  });
-
-  // Per-window silence backoff state, keyed by "session.windowIndex.id"
-  const silenceState = new Map<string, { current: number; factor: number; cap: number }>();
-
-  // Track watcher for cleanup
-  let watcher: FSWatcher | null = null;
-
-  /** Parse "session.windowIndex.id" from a signal filename. */
-  function parseSignalFilename(filename: string): { session: string; winIdx: number; id: string } | null {
-    const lastDot = filename.lastIndexOf(".");
-    const secondLastDot = filename.lastIndexOf(".", lastDot - 1);
-    if (secondLastDot === -1) return null;
-    const session = filename.slice(0, secondLastDot);
-    const winStr = filename.slice(secondLastDot + 1, lastDot);
-    const winIdx = parseInt(winStr);
-    if (isNaN(winIdx)) return null;
-    const id = filename.slice(lastDot + 1);
-    return { session, winIdx, id };
-  }
-
-  function handleCompletionSignal(filepath: string, filename: string) {
-    const exitCode = readFileSync(filepath, "utf-8").trim();
-    unlinkSync(filepath);
-
-    const parsed = parseSignalFilename(filename);
-    if (!parsed) return;
-    const { session, winIdx, id } = parsed;
-
-    // Disable silence monitoring for this window
-    const silenceKey = `${session}.${winIdx}.${id}`;
-    if (silenceState.has(silenceKey)) {
-      silenceState.delete(silenceKey);
-      execSafe(`tmux set-option -w -t ${session}:${winIdx} monitor-silence 0`);
-      execSafe(`tmux set-hook -uw -t ${session}:${winIdx} alert-silence`);
-    }
-
-    // Get window name
-    const windows = getWindows(session);
-    const win = windows.find((w) => w.index === winIdx);
-    const winName = win?.title ?? `window ${winIdx}`;
-
-    // Capture recent output
-    const output = execSafe(`tmux capture-pane -t ${session}:${winIdx} -p -S -30`);
-    const trimmedOutput = (output ?? "").split("\n").filter(l => l.trim()).slice(-20).join("\n");
-
-    const code = parseInt(exitCode);
-    const status = code === 0 ? "completed successfully" : `exited with code ${code}`;
-
-    pi.sendMessage({
-      customType: "tmux-completion",
-      content: `tmux window "${winName}" (:${winIdx}) ${status}.\n\n\`\`\`\n${trimmedOutput}\n\`\`\``,
-      display: true,
-    }, {
-      triggerTurn: true,
-      deliverAs: "followUp",
-    });
-  }
-
-  function handleSilenceSignal(filepath: string, filename: string) {
-    unlinkSync(filepath);
-
-    // Strip "silent." prefix and parse
-    const inner = filename.slice("silent.".length);
-    const parsed = parseSignalFilename(inner);
-    if (!parsed) return;
-    const { session, winIdx, id } = parsed;
-
-    const silenceKey = `${session}.${winIdx}.${id}`;
-    const state = silenceState.get(silenceKey);
-    if (!state) return; // No silence tracking (or already completed)
-
-    // Get window name
-    const windows = getWindows(session);
-    const win = windows.find((w) => w.index === winIdx);
-    const winName = win?.title ?? `window ${winIdx}`;
-
-    // Capture recent output
-    const output = execSafe(`tmux capture-pane -t ${session}:${winIdx} -p -S -30`);
-    const trimmedOutput = (output ?? "").split("\n").filter(l => l.trim()).slice(-20).join("\n");
-
-    pi.sendMessage({
-      customType: "tmux-silence",
-      content: `tmux window "${winName}" (:${winIdx}) has been silent for ${state.current}s — may be waiting for input. Use action "mute" with window ${winIdx} to suppress further silence notifications for this window.\n\n\`\`\`\n${trimmedOutput}\n\`\`\``,
-      display: true,
-    }, {
-      triggerTurn: true,
-      deliverAs: "followUp",
-    });
-
-    // Backoff: increase monitor-silence interval
-    const next = Math.min(Math.round(state.current * state.factor), state.cap);
-    state.current = next;
-    execSafe(`tmux set-option -w -t ${session}:${winIdx} monitor-silence ${next}`);
-  }
-
-  function startWatching() {
-    if (watcher) return;
-
-    const dir = getSignalDir();
-    watcher = chokidarWatch(dir, {
-      ignoreInitial: true,
-      depth: 0,
-      // Ignore script subdirectory and .sh files
-      ignored: [join(dir, "s"), /\.sh$/],
-      // Small stabilization delay for atomic writes
-      awaitWriteFinish: { stabilityThreshold: 100, pollInterval: 50 },
-    });
-
-    watcher.on("add", (filepath) => {
-      try {
-        const filename = filepath.split("/").pop()!;
-        if (filename.startsWith("silent.")) {
-          handleSilenceSignal(filepath, filename);
-        } else {
-          handleCompletionSignal(filepath, filename);
-        }
-      } catch {
-        // Ignore errors from racing deletes etc.
-      }
-    });
-  }
-
-  // Clean up on shutdown
-  pi.on("session_shutdown", async () => {
-    if (watcher) {
-      await watcher.close();
-      watcher = null;
-    }
-    silenceState.clear();
-    // Remove this instance's signal directory
-    if (SIGNAL_DIR) {
-      try { execSync(`rm -rf "${SIGNAL_DIR}"`, { timeout: 5000 }); } catch {}
-    }
-  });
-
-  // Event API for cross-extension use (e.g. external-editor)
-  globalState.__piTmuxRunAndAttachUnsubscribe?.();
-  globalState.__piTmuxRunAndAttachUnsubscribe = pi.events.on("pi-tmux:run-and-attach", ({ cwd, command, name, callback }: {
-    cwd: string;
-    command: string;
-    name?: string;
-    callback: (result: { windowIndex: number; attachMsg: string } | { error: string }) => void;
-  }) => {
-    try {
-      const gitRoot = getGitRoot(cwd);
-      if (!gitRoot) {
-        callback({ error: "Not in a git repository — tmux mode requires a git repo." });
-        return;
-      }
-      const session = sessionName(gitRoot);
-      ensureSession(session, gitRoot);
-      const winIdx = runInWindow(session, gitRoot, command, name);
-      const attachMsg = openTerminalTab(session, winIdx);
-      callback({ windowIndex: winIdx, attachMsg });
-    } catch (e: any) {
-      callback({ error: e.message ?? String(e) });
-    }
-  });
-
-  // /tmux — attach in terminal
+  /**
+   * /tmux — open a new terminal tab/window attached to the project's tmux
+   * session.  Delegates to `attachToSession` in tmux-utils which detects
+   * the running terminal emulator (Ghostty, iTerm2, kitty, etc.).
+   *
+   * Ref: https://man.openbsd.org/tmux#attach-session
+   */
   pi.registerCommand("tmux", {
     description: "Open a terminal tab attached to this project's tmux session",
     handler: async (_args, ctx) => {
       const msg = attachToSession(ctx.cwd);
-      ctx.ui.notify(msg, msg.startsWith("Failed") || msg.startsWith("No") || msg.startsWith("Not") ? "error" : "info");
+      const isError =
+        msg.startsWith("Failed") ||
+        msg.startsWith("No") ||
+        msg.startsWith("Not");
+      ctx.ui.notify(msg, isError ? "error" : "info");
     },
   });
 
-  // /tmux:cat — capture window output into conversation
+  /**
+   * /tmux:cat — let the user pick a tmux window (or all windows) and inject
+   * the captured pane output into the conversation.  Useful for pulling
+   * terminal output into context without copy-pasting.
+   *
+   * Ref: https://man.openbsd.org/tmux#capture-pane
+   */
   pi.registerCommand("tmux:cat", {
     description: "Capture tmux window output and bring it into the conversation",
     handler: async (_args, ctx) => {
       const gitRoot = getGitRoot(ctx.cwd);
-      if (!gitRoot) { ctx.ui.notify("Not in a git repository.", "error"); return; }
+      if (!gitRoot) {
+        ctx.ui.notify("Not in a git repository.", "error");
+        return;
+      }
 
       const session = sessionName(gitRoot);
-      if (!sessionExists(session)) { ctx.ui.notify("No tmux session for this project.", "error"); return; }
+      if (!sessionExists(session)) {
+        ctx.ui.notify("No tmux session for this project.", "error");
+        return;
+      }
 
       const windows = getWindows(session);
-      if (windows.length === 0) { ctx.ui.notify("No windows in session.", "error"); return; }
+      if (windows.length === 0) {
+        ctx.ui.notify("No windows in session.", "error");
+        return;
+      }
 
+      // Build a selection list: "all windows" first, then each individual window.
       const options = [
         "all windows",
-        ...windows.map((w) => `:${w.index}  ${w.title}${w.active ? "  (active)" : ""}`),
+        ...windows.map(
+          (w) => `:${w.index}  ${w.title}${w.active ? "  (active)" : ""}`
+        ),
       ];
 
       const choice = await ctx.ui.select("Capture output from:", options);
@@ -343,43 +137,74 @@ export default function (pi: ExtensionAPI) {
       if (choice === 0 || choice === "all windows") {
         target = "all";
       } else {
-        const idx = typeof choice === "number" ? choice - 1 : options.indexOf(String(choice)) - 1;
+        // Map the selection back to a window index.
+        const idx =
+          typeof choice === "number"
+            ? choice - 1
+            : options.indexOf(String(choice)) - 1;
         const win = windows[idx];
-        if (!win) { ctx.ui.notify("Invalid window selection.", "error"); return; }
+        if (!win) {
+          ctx.ui.notify("Invalid window selection.", "error");
+          return;
+        }
         target = win.index;
       }
+
       const output = capturePanes(session, target);
 
-      pi.sendUserMessage(`Here is the tmux output:\n\n\`\`\`\n${output}\n\`\`\``, {
-        deliverAs: "followUp",
-      });
+      // Inject the captured output as a follow-up user message so the model
+      // can reason about it on the next turn.
+      pi.sendUserMessage(
+        `Here is the tmux output:\n\n\`\`\`\n${output}\n\`\`\``,
+        { deliverAs: "followUp" }
+      );
     },
   });
 
-  // /tmux:clear — kill windows where the command has finished (shell is idle)
+  /**
+   * /tmux:clear — find tmux windows where the foreground process is a bare
+   * shell with no children (i.e. the original command finished) and kill them.
+   * Keeps the session tidy without destroying windows that are still working.
+   *
+   * Ref: https://man.openbsd.org/tmux#kill-window
+   */
   pi.registerCommand("tmux:clear", {
     description: "Kill tmux windows where the command has finished (idle shells)",
     handler: async (_args, ctx) => {
       const gitRoot = getGitRoot(ctx.cwd);
-      if (!gitRoot) { ctx.ui.notify("Not in a git repository.", "error"); return; }
+      if (!gitRoot) {
+        ctx.ui.notify("Not in a git repository.", "error");
+        return;
+      }
 
       const session = sessionName(gitRoot);
-      if (!sessionExists(session)) { ctx.ui.notify("No tmux session for this project.", "error"); return; }
+      if (!sessionExists(session)) {
+        ctx.ui.notify("No tmux session for this project.", "error");
+        return;
+      }
 
+      // Query every window's foreground process and its PID.
       const shells = new Set(["bash", "zsh", "sh", "fish", "dash"]);
       const raw = execSafe(
         `tmux list-windows -t ${session} -F "#{window_index}|||#{window_name}|||#{pane_current_command}|||#{pane_pid}"`
       );
-      if (!raw) { ctx.ui.notify("No windows in session.", "error"); return; }
+      if (!raw) {
+        ctx.ui.notify("No windows in session.", "error");
+        return;
+      }
 
-      const idle = raw.split("\n")
+      // A window is "idle" when its foreground process is a shell AND that
+      // shell has no child processes (nothing running inside it).
+      const idle = raw
+        .split("\n")
         .map((line) => {
           const [idx, name, cmd, pid] = line.split("|||");
           return { index: parseInt(idx), name, cmd, pid };
         })
         .filter((w) => {
           if (!shells.has(w.cmd)) return false;
-          // Only idle if the shell has no child processes
+          // pgrep -P checks for child processes of the shell's PID.
+          // Ref: https://man.openbsd.org/pgrep
           const children = execSafe(`pgrep -P ${w.pid}`);
           return !children;
         });
@@ -393,267 +218,161 @@ export default function (pi: ExtensionAPI) {
         execSafe(`tmux kill-window -t ${session}:${w.index}`);
       }
 
-      // Kill session if no windows remain
+      // If we killed every window the session itself is gone.
       if (!sessionExists(session)) {
-        ctx.ui.notify(`Cleared ${idle.length} idle window(s) — session closed.`, "info");
+        ctx.ui.notify(
+          `Cleared ${idle.length} idle window(s) — session closed.`,
+          "info"
+        );
       } else {
         ctx.ui.notify(`Cleared ${idle.length} idle window(s).`, "info");
       }
     },
   });
 
-  // tmux tool — for the agent
+  // ── Tool: launch workspace ──────────────────────────────────────────
+
   pi.registerTool({
     name: "tmux",
     label: "tmux",
-    description: `Manage a tmux session for the current project (one session per git root).
+    description: `Launch a tmux workspace and start Pi on a task (fire-and-forget).
 
-WHEN TO USE: Prefer this over bash for long-running or background commands: dev servers, file watchers, build processes, test suites, anything that runs continuously or takes more than a few seconds. Use bash for quick one-shot commands that complete immediately (ls, cat, grep, git status, etc.).
+Creates a tmux session for the project with two windows:
+  :0  shell — general-purpose terminal at the project root
+  :1  pi    — Pi coding agent, pre-loaded with the task
 
-Actions:
-- run: Run a command in a new tmux window. If the session already exists, a new window is added to it. When the command finishes, the agent is automatically notified with the exit code and recent output. Use silenceTimeout to get notified when the command may be waiting for input.
-- attach: Open a new terminal tab attached to the session (for the user to interact with). Pass window to target a specific window. Supports iTerm2, Terminal.app, kitty, ghostty, WezTerm, and tmux nesting.
-- peek: Capture recent output from tmux windows. Use window param to target a specific window, or omit for all. Use this to check on running processes.
-- list: List all windows in the session.
-- kill: Kill the entire session.
-- mute: Suppress silence notifications for a window (requires window index). Use when a command is expected to have long silence periods, not waiting for input.
+Opens a new Ghostty window attached to the Pi window so the user can
+watch progress and interact directly. No completion tracking — the user
+takes it from here.
 
-The user can also type /tmux to attach in a new terminal tab, or /tmux:cat to select a window and bring its output into the conversation.`,
-    promptSnippet: "Manage a tmux session for the current project (one session per git root). Prefer this over bash for long-running or background commands.",
+Use this for both git-tracked projects (session named after the repo) and
+ad-hoc work (random session name).`,
+
+    promptSnippet:
+      "Launch a tmux workspace with Pi working on a task, fire-and-forget.",
+
     promptGuidelines: [
-      "Prefer tmux over bash for long-running or background commands: dev servers, file watchers, build processes, test suites, anything that runs continuously or takes more than a few seconds. Use bash for quick one-shot commands that complete immediately (ls, cat, grep, git status, etc.).",
-      "After using tmux 'run', you do not need to poll or wait to find out when a command finishes. The session will automatically notify you with the exit code and recent output when the command completes — just move on to other work. You can still peek at any time to check intermediate output from a running process.",
-      "For commands that might prompt for input (installers, interactive tools, confirmations), use silenceTimeout to get notified when the command goes quiet. Defaults: 60s initial, 1.5x backoff factor, 5min cap.",
+      "Use this tool to delegate work to a separate Pi instance. It creates " +
+        "a tmux session, starts Pi with the task, and opens a Ghostty window " +
+        "for the user.",
+      "After launching, the user takes over. Do not monitor, wait, or check " +
+        "on the delegated work.",
+      "For git projects the session is named after the repo. For ad-hoc work " +
+        "a random session name is used. The user can override with 'name'.",
     ],
+
     parameters: TmuxParams,
 
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
-      const gitRoot = getGitRoot(ctx.cwd);
-      if (!gitRoot) {
-        return {
-          content: [{ type: "text", text: "Error: not in a git repository." }],
-          isError: true,
-        };
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      // ── Resolve project directory ────────────────────────────────────
+      const cwd = params.cwd ?? ctx.cwd;
+      const gitRoot = getGitRoot(cwd);
+
+      // For git projects we anchor everything at the repo root so all
+      // windows share the same starting directory.  For ad-hoc work we
+      // just use the provided (or current) working directory.
+      const workDir = gitRoot ?? cwd;
+
+      // ── Determine session name ───────────────────────────────────────
+      // Priority: explicit name > git-derived > random ad-hoc name.
+      // sanitizeSessionName returns undefined for empty/invalid input,
+      // so we fall through gracefully.
+      const session = params.name
+        ? sanitizeSessionName(params.name) ??
+          `adhoc-${randomBytes(4).toString("hex")}`
+        : gitRoot
+          ? sessionName(gitRoot)
+          : `adhoc-${randomBytes(4).toString("hex")}`;
+
+      // ── 1) Create session with sensible windows ──────────────────────
+      // ensureSession creates a detached session if one doesn't exist.
+      // Window 0 is created automatically — we rename it to "shell".
+      // Ref: https://man.openbsd.org/tmux#new-session
+      const created = ensureSession(session, workDir);
+      if (created) {
+        execSafe(`tmux rename-window -t ${session}:0 shell`);
       }
 
-      const session = sessionName(gitRoot);
+      // Add a dedicated window for Pi.
+      // -P -F "#{window_index}" makes tmux print the new window's index.
+      // Ref: https://man.openbsd.org/tmux#new-window
+      const piWinRaw = exec(
+        `tmux new-window -t ${session} -n pi -c "${escapeForTmux(workDir)}" -P -F "#{window_index}"`
+      );
+      const piIdx = parseInt(piWinRaw);
 
-      switch (params.action) {
-        case "run": {
-          if (!params.command) {
-            return {
-              content: [{ type: "text", text: "Error: 'command' required for run action." }],
-              isError: true,
-            };
-          }
+      // ── 2) Start Pi with the user's task (fire-and-forget) ───────────
+      // First, launch the `pi` binary inside the new window.
+      // Ref: https://man.openbsd.org/tmux#send-keys
+      exec(`tmux send-keys -t ${session}:${piIdx} pi Enter`);
 
-          // Start watching for completions
-          startWatching();
+      // Write the task to a temp file so we don't have to worry about
+      // shell escaping for complex multi-line task descriptions.
+      const taskId = randomBytes(4).toString("hex");
+      const taskFile = join("/tmp", `pi-task-${taskId}.txt`);
+      writeFileSync(taskFile, params.task);
 
-          const signalDir = getSignalDir();
-          const exists = sessionExists(session);
-          const timeout = params.silenceTimeout ?? 0;
-          const silence: SilenceConfig | undefined = timeout > 0
-            ? { timeout, factor: params.silenceBackoffFactor ?? 1.5, cap: params.silenceBackoffCap ?? 300 }
-            : undefined;
-          let windowIndex: number;
-          let windowId: string;
+      // A background shell job waits for Pi to initialise (3s), then
+      // pastes the task text via tmux's buffer mechanism (handles
+      // multi-line content safely) and submits it with Enter.
+      //
+      // tmux load-buffer reads a file into a paste buffer.
+      // tmux paste-buffer -d pastes it into the target pane and deletes
+      // the buffer afterward.
+      // Ref: https://man.openbsd.org/tmux#load-buffer
+      // Ref: https://man.openbsd.org/tmux#paste-buffer
+      const sendScript = [
+        `sleep 3`,
+        `tmux load-buffer "${taskFile}"`,
+        `tmux paste-buffer -t ${session}:${piIdx} -d`,
+        `sleep 0.5`,
+        `tmux send-keys -t ${session}:${piIdx} Enter`,
+        `rm -f "${taskFile}"`,
+      ].join(" && ");
 
-          if (!exists) {
-            const winName = (params.name ?? params.command.split(/[|;&\s]/)[0].split("/").pop() ?? "shell").slice(0, 30);
-            exec(`tmux new-session -d -s ${session} -n "${escapeForTmux(winName)}" -c "${gitRoot}"`);
-            // Enable silence alerts for all windows regardless of which is current
-            exec(`tmux set-option -t ${session} silence-action any`);
-            windowId = sendCommandWithSignal(signalDir, session, 0, params.command, silence);
-            windowIndex = 0;
-          } else {
-            // Ensure silence-action is set even on pre-existing sessions
-            if (silence) {
-              execSafe(`tmux set-option -t ${session} silence-action any`);
-            }
-            const result = addWindow(signalDir, session, gitRoot, params.command, params.name, silence);
-            windowIndex = result.index;
-            windowId = result.id;
-          }
+      // Fire the background job — we don't wait for it to finish.
+      // The 5s timeout on execSync is just a safety net for the fork
+      // itself; the backgrounded subshell runs independently.
+      execSync(`(${sendScript}) &`, { shell: "/bin/bash", timeout: 5000 });
 
-          // Register silence backoff state
-          if (silence) {
-            silenceState.set(`${session}.${windowIndex}.${windowId}`, {
-              current: silence.timeout,
-              factor: silence.factor,
-              cap: silence.cap,
-            });
-          }
+      // ── 3) Open Ghostty with the Pi window visible ───────────────────
+      // Launch a new Ghostty window attached to the Pi window in the
+      // session.  The `&` backgrounds the process so we don't block.
+      // Ref: https://ghostty.org/docs/help/cli
+      const attachCmd = `tmux attach -t ${session}:${piIdx}`;
+      execSync(`ghostty -e ${attachCmd} &`, {
+        shell: "/bin/bash",
+        timeout: 5000,
+      });
 
-          const label = params.name ? `${params.name}: ` : "";
-          return {
-            content: [
-              {
-                type: "text",
-                text: `${exists ? "Added to" : "Created"} session ${session}\n  :${windowIndex}  ${label}${params.command}`,
-              },
-            ],
-            details: { session, existed: exists, windowIndex },
-          };
-        }
-
-        case "attach": {
-          if (!sessionExists(session)) {
-            return {
-              content: [{ type: "text", text: `No session '${session}' to attach to.` }],
-              isError: true,
-            };
-          }
-
-          const win = params.window;
-          if (win === "all") {
-            return {
-              content: [{ type: "text", text: "Error: 'window' must be a numeric index for attach action." }],
-              isError: true,
-            };
-          }
-
-          const windowIndex =
-            win === undefined
-              ? undefined
-              : typeof win === "number"
-                ? win
-                : parseInt(win);
-
-          if (win !== undefined && isNaN(windowIndex as number)) {
-            return {
-              content: [{ type: "text", text: `Error: invalid window index '${win}'.` }],
-              isError: true,
-            };
-          }
-
-          const msg = attachToSession(ctx.cwd, windowIndex);
-          const failed = msg.startsWith("Failed") || msg.startsWith("No ");
-          return {
-            content: [{ type: "text", text: msg }],
-            details: { session, ...(windowIndex !== undefined && { windowIndex }) },
-            ...(failed && { isError: true }),
-          };
-        }
-
-        case "peek": {
-          if (!sessionExists(session)) {
-            return {
-              content: [{ type: "text", text: `No session '${session}'.` }],
-              isError: true,
-            };
-          }
-
-          const win =
-            params.window === undefined || params.window === "all"
-              ? "all" as const
-              : typeof params.window === "number"
-                ? params.window
-                : parseInt(params.window);
-
-          const output = capturePanes(
-            session,
-            typeof win === "string" ? win : isNaN(win as number) ? "all" : win
-          );
-          return {
-            content: [{ type: "text", text: output }],
-            details: { session },
-          };
-        }
-
-        case "list": {
-          if (!sessionExists(session)) {
-            return {
-              content: [{ type: "text", text: `No session '${session}'.` }],
-              isError: true,
-            };
-          }
-
-          const windows = getWindows(session);
-          const lines = formatWindowLines(windows);
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Session ${session} — ${windows.length} window(s)\n${lines.join("\n")}`,
-              },
-            ],
-            details: { session, windows },
-          };
-        }
-
-        case "kill": {
-          if (!sessionExists(session)) {
-            return {
-              content: [{ type: "text", text: `No session '${session}' to kill.` }],
-            };
-          }
-
-          exec(`tmux kill-session -t ${session}`);
-          return {
-            content: [{ type: "text", text: `Killed session ${session}.` }],
-          };
-        }
-
-        case "mute": {
-          const win = params.window;
-          if (win === undefined || win === "all") {
-            return {
-              content: [{ type: "text", text: "Error: 'window' (index) required for mute action." }],
-              isError: true,
-            };
-          }
-
-          const winIdx = typeof win === "number" ? win : parseInt(win);
-          if (isNaN(winIdx)) {
-            return {
-              content: [{ type: "text", text: `Error: invalid window index '${win}'.` }],
-              isError: true,
-            };
-          }
-
-          // Remove silence state for this window
-          let muted = false;
-          for (const key of silenceState.keys()) {
-            // Keys are "session.windowIndex.id"
-            const parsed = parseSignalFilename(key);
-            if (parsed && parsed.session === session && parsed.winIdx === winIdx) {
-              silenceState.delete(key);
-              muted = true;
-            }
-          }
-
-          // Disable tmux silence monitoring
-          execSafe(`tmux set-option -w -t ${session}:${winIdx} monitor-silence 0`);
-          execSafe(`tmux set-hook -uw -t ${session}:${winIdx} alert-silence`);
-
-          const windows = getWindows(session);
-          const w = windows.find((w) => w.index === winIdx);
-          const winName = w?.title ?? `window ${winIdx}`;
-
-          return {
-            content: [{ type: "text", text: `Muted silence notifications for "${winName}" (:${winIdx}).` }],
-          };
-        }
-
-        default:
-          return {
-            content: [{ type: "text", text: `Unknown action: ${params.action}` }],
-            isError: true,
-          };
-      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: [
+              `Launched workspace "${session}" in Ghostty.`,
+              `  :0  shell`,
+              `  :${piIdx}  pi — task handed off`,
+            ].join("\n"),
+          },
+        ],
+        details: { session, piWindow: piIdx, workDir },
+      };
     },
 
-    renderCall(args, theme) {
-      const action = args.action ?? "tmux";
-      let text = theme.fg("toolTitle", theme.bold("tmux "));
-      text += theme.fg("accent", action);
+    // ── Render helpers ────────────────────────────────────────────────
+    // These control how the tool call and its result appear in Pi's TUI.
+    // Ref: https://github.com/badlogic/pi (TUI rendering docs)
 
-      if (action === "run" && args.command) {
-        const label = args.name ? theme.fg("text", args.name + ": ") : "";
-        text += "\n  " + label + theme.fg("muted", args.command);
-      } else if ((action === "attach" || action === "peek") && args.window !== undefined) {
-        text += theme.fg("muted", ` :${args.window}`);
+    renderCall(args, theme) {
+      let text = theme.fg("toolTitle", theme.bold("tmux "));
+      text += theme.fg("accent", "launch");
+
+      if (args.task) {
+        const t = String(args.task);
+        // Truncate long tasks to keep the TUI compact.
+        const truncated = t.length > 80 ? t.slice(0, 80) + "…" : t;
+        text += "\n  " + theme.fg("muted", truncated);
       }
 
       return new Text(text, 0, 0);
@@ -667,7 +386,6 @@ The user can also type /tmux to attach in a new terminal tab, or /tmux:cat to se
         return new Text(theme.fg("error", raw), 0, 0);
       }
 
-      // First line is the summary, rest is detail
       const lines = raw.split("\n");
       const summary = lines[0] ?? "";
       const detail = lines.slice(1).join("\n");
@@ -679,34 +397,5 @@ The user can also type /tmux to attach in a new terminal tab, or /tmux:cat to se
 
       return new Text(text, 0, 0);
     },
-  });
-
-  // Custom renderer for completion notifications
-  pi.registerMessageRenderer("tmux-completion", (message, { expanded }, theme) => {
-    const lines = (message.content as string).split("\n");
-    const summary = lines[0] ?? "";
-    const detail = lines.slice(1).join("\n");
-
-    const icon = summary.includes("successfully") ? theme.fg("success", "✓") : theme.fg("error", "✗");
-    let text = `${icon} ${theme.fg("toolTitle", "tmux")} ${summary}`;
-    if (expanded && detail) {
-      text += "\n" + theme.fg("dim", detail);
-    }
-
-    return new Text(text, 0, 0);
-  });
-
-  // Custom renderer for silence notifications
-  pi.registerMessageRenderer("tmux-silence", (message, { expanded }, theme) => {
-    const lines = (message.content as string).split("\n");
-    const summary = lines[0] ?? "";
-    const detail = lines.slice(1).join("\n");
-
-    let text = `${theme.fg("warning", "⏸")} ${theme.fg("toolTitle", "tmux")} ${summary}`;
-    if (expanded && detail) {
-      text += "\n" + theme.fg("dim", detail);
-    }
-
-    return new Text(text, 0, 0);
   });
 }

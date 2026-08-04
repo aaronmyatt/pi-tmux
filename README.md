@@ -1,6 +1,6 @@
 # pi-tmux
 
-A [pi](https://github.com/badlogic/pi) coding agent extension that manages a tmux session per project (one per git root).
+A [pi](https://github.com/badlogic/pi) coding agent extension that launches tmux workspaces and delegates tasks to separate Pi instances — fire-and-forget.
 
 ## Install
 
@@ -14,46 +14,43 @@ Or try without installing:
 pi -e npm:@romansix/pi-tmux
 ```
 
-## Features
+## How it works
 
-### `tmux` tool
+When the agent uses the `tmux` tool, it:
 
-Provides a `tmux` tool for the agent with these actions:
+1. **Creates a tmux session** for the project with two windows:
+   - `:0 shell` — general-purpose terminal at the project root
+   - `:1 pi` — Pi coding agent, pre-loaded with the task
+2. **Starts Pi** in the `pi` window and sends the task text (fire-and-forget)
+3. **Opens a Ghostty window** attached to the `pi` window so you can watch and interact
 
-- **run** — Run a command in a new tmux window. When the command finishes, the agent is automatically notified with the exit code and recent output, so it doesn't need to wait around.
-- **attach** — Open a new terminal tab/window attached to the session. Pass `window` to target a specific window. Supports iTerm2, Terminal.app, kitty, ghostty, WezTerm, and tmux nesting. Falls back to printing the attach command for unsupported terminals.
-- **peek** — Capture recent output from tmux windows. Use `window` to target a specific window, or omit for all.
-- **list** — List all windows in the session.
-- **kill** — Kill the entire session.
-- **mute** — Suppress silence notifications for a window. Use when a command is expected to have long silence periods, not waiting for input.
+From there, you're in control. The delegating agent doesn't monitor, wait, or report back.
 
-Each command's script is echoed before execution (`cat "$0"`) so you can see exactly what's running — including heredocs and complex constructs that `set -x` would miss.
+## `tmux` tool
 
-### Silence detection
+The agent has a single `tmux` tool with these parameters:
 
-When running commands that might prompt for input (installers, interactive tools, confirmations), the agent can set `silenceTimeout` to be notified when the command goes quiet.
-
-| Parameter | Description | Default |
+| Parameter | Required | Description |
 |---|---|---|
-| `silenceTimeout` | Initial seconds of silence before notifying. 0 or omitted to disable. | — |
-| `silenceBackoffFactor` | Multiply the interval after each notification. | 1.5 |
-| `silenceBackoffCap` | Max silence interval in seconds. | 300 (5 min) |
+| `task` | Yes | The task or request to hand off to the new Pi session |
+| `cwd` | No | Project directory (defaults to current cwd; git root is resolved automatically) |
+| `name` | No | Override the tmux session name |
 
-The notification includes a peek of the window output so the agent can decide whether to act or mute the window.
+For **git projects**, the session is named after the repository (deterministic, collision-resistant). For **ad-hoc work** outside a git repo, a random session name is generated.
 
-### Commands
+## Commands
 
-- `/tmux` — Open a terminal tab attached to the project's tmux session
+- `/tmux` — Open a terminal tab attached to this project's tmux session
 - `/tmux:cat` — Select a tmux window and bring its output into the conversation
-- `/tmux:clear` — Kill idle tmux windows (shells with no running child processes)
+- `/tmux:clear` — Kill tmux windows where the command has finished (idle shells)
 
-### Human-friendly session names
+## Human-friendly session names
 
 By default, `pi-tmux` uses a deterministic session name derived from the git root:
 
 - `<repo-basename>-<short-hash>`
 
-That keeps collisions unlikely when many repositories share the same name, but it can be hard to read. You can override the session name in two ways.
+You can override this in two ways.
 
 **Project-local override** — add `<gitRoot>/.pi/tmux.json`:
 
@@ -63,15 +60,13 @@ That keeps collisions unlikely when many repositories share the same name, but i
 }
 ```
 
-This is the best option when you want the whole team to use the same tmux session name for a repository.
-
 **Temporary shell override** — set an environment variable before launching Pi:
 
 ```bash
 export PI_TMUX_SESSION_NAME=pipe-down-core
 ```
 
-The override is sanitized to a tmux-friendly target (for example, spaces become `-`, and the name is lowercased).
+The override is sanitized to a tmux-friendly target (spaces become `-`, lowercased, etc.).
 
 ## Library usage
 

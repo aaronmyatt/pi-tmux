@@ -20,9 +20,7 @@
       "./extensions"
     ]
   },
-  "dependencies": {
-    "chokidar": "^4"
-  },
+  "dependencies": {},
   "peerDependencies": {
     "@mariozechner/pi-ai": "*",
     "@mariozechner/pi-coding-agent": "*",
